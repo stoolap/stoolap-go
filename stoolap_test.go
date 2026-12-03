@@ -2208,13 +2208,37 @@ func TestTimestampTextFormsMatchEngine(t *testing.T) {
 		"2024/03/04", "03/04/2024", "04/03/2024", "15/05/2023", "05:06:07", "05:06:07.5", "05:06", "nope", "",
 	}
 	for _, in := range inputs {
-		rows, err := db.QueryParams(ctx, "SELECT CAST($1 AS TIMESTAMP), $1", []any{in})
+		rows, err := db.QueryParams(ctx, "SELECT $1", []any{in})
 		if err != nil {
 			t.Fatal(err)
 		}
 		rows.Next()
+		got := rows.Timestamp(0)
+		rows.Close()
+
+		// Engine 0.5.1 answers NULL for a text it cannot read; since core
+		// change 1259 the CAST is a type error instead. Both mean the engine
+		// refused the text, and then the driver must refuse it as well. A
+		// text the engine reads must give the driver the same instant.
+		rows, err = db.QueryParams(ctx, "SELECT CAST($1 AS TIMESTAMP)", []any{in})
+		if err == nil {
+			rows.Next()
+			err = rows.Err()
+		}
+		if err != nil {
+			if rows != nil {
+				rows.Close()
+			}
+			if !strings.HasPrefix(err.Error(), "type error: cannot cast TEXT") {
+				t.Fatalf("%q: %v", in, err)
+			}
+			if !got.IsZero() {
+				t.Errorf("%q: engine refuses it, driver read %v", in, got)
+			}
+			continue
+		}
 		engineNull := rows.IsNull(0)
-		engine, got := rows.Timestamp(0), rows.Timestamp(1)
+		engine := rows.Timestamp(0)
 		rows.Close()
 		if engineNull != got.IsZero() || (!engineNull && !engine.Equal(got)) {
 			t.Errorf("%q: engine null=%v %v, driver %v", in, engineNull, engine, got)
