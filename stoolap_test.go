@@ -1239,6 +1239,68 @@ func TestWriteConflictIsRetryable(t *testing.T) {
 	}
 }
 
+// TestRefusedCommit: the engine frees the transaction handle even when the
+// commit fails, so the error must come from the global slot, Rollback after
+// it must be a no-op, and the database must stay usable.
+func TestRefusedCommit(t *testing.T) {
+	db := openTestDB(t)
+	defer db.Close()
+	ctx := context.Background()
+	if _, err := db.Exec(ctx, "CREATE TABLE pk (id INTEGER PRIMARY KEY, v INTEGER)"); err != nil {
+		t.Fatal(err)
+	}
+	other, err := db.Clone()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer other.Close()
+
+	tx1, err := db.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tx2, err := other.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tx1.Exec(ctx, "INSERT INTO pk VALUES (1, 1)"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tx2.Exec(ctx, "INSERT INTO pk VALUES (1, 2)"); err != nil {
+		t.Fatal(err)
+	}
+	if err := tx1.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	err = tx2.Commit()
+	var stErr *Error
+	if !errors.As(err, &stErr) {
+		t.Fatalf("second commit of the same primary key: got %T %v, want *stoolap.Error", err, err)
+	}
+	if stErr.Code() != ErrPrimaryKeyConstraint || !strings.HasPrefix(err.Error(), "primary key constraint failed") {
+		t.Errorf("refused commit: code %d %q", stErr.Code(), err)
+	}
+	if err := tx2.Rollback(); err != nil {
+		t.Errorf("Rollback after a refused commit: %v", err)
+	}
+	if err := tx2.Commit(); err != nil {
+		t.Errorf("Commit after a refused commit: %v", err)
+	}
+
+	rows, err := db.Query(ctx, "SELECT v FROM pk WHERE id = 1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	var v int64
+	if !rows.Next() || rows.Scan(&v) != nil || v != 1 {
+		t.Errorf("row 1: v = %d, want 1 from the first commit", v)
+	}
+	if _, err := other.Exec(ctx, "INSERT INTO pk VALUES (2, 2)"); err != nil {
+		t.Errorf("insert after a refused commit: %v", err)
+	}
+}
+
 // TestClassifyErrorTexts covers the engine messages a unit test cannot raise
 // on an in-memory database, exactly as src/core/error.rs writes them.
 func TestClassifyErrorTexts(t *testing.T) {
