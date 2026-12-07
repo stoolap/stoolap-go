@@ -596,6 +596,9 @@ func (tx *Tx) QueryNamedAll(ctx context.Context, query string, args []sql.NamedA
 }
 
 // Commit commits the transaction.
+// The engine frees the transaction handle whether the commit succeeds or
+// fails, so tx.ptr is always zeroed. On failure the error is read from the
+// process-global error slot (the handle is no longer valid).
 func (tx *Tx) Commit() error {
 	if tx.ptr == 0 {
 		return errTxDone
@@ -605,10 +608,10 @@ func (tx *Tx) Commit() error {
 	defer e.mu.Unlock()
 	ctx := context.Background()
 	rc := e.call1(ctx, e.fnTxCommit, uint64(tx.ptr))
-	if int32(rc) != stoolapOK {
-		return e.errFrom(ctx, e.fnTxErrmsg, tx.ptr)
-	}
 	tx.ptr = 0
+	if int32(rc) != stoolapOK {
+		return e.errFrom(ctx, e.fnErrmsg, 0)
+	}
 	return nil
 }
 

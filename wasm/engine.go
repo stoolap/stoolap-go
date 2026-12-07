@@ -556,8 +556,37 @@ func payloadSize(arg any) uint32 {
 		return uint32(len(v))
 	case []byte:
 		return uint32(len(v))
+	case time.Time:
+		if !timestampFits(v) {
+			return timestampTextMax
+		}
 	}
 	return 0
+}
+
+// A time.Time parameter travels as nanoseconds since the epoch when an int64
+// holds the instant, 1677-09-21 to 2262-04-11. Outside that it travels as
+// RFC 3339 text, which the engine reads into a TIMESTAMP of years 0000 to
+// 9999 (engine 0.5.2). A time beyond those years has no engine value.
+var (
+	nanosMin          = time.Unix(0, math.MinInt64)
+	nanosMax          = time.Unix(0, math.MaxInt64)
+	errTimestampRange = errors.New("stoolap-wasm: timestamp year outside 0000 to 9999")
+)
+
+// timestampTextMax bounds the text of a far timestamp, "0000-01-01T00:00:00.000000001Z".
+const timestampTextMax = 32
+
+func timestampFits(t time.Time) bool {
+	return !t.Before(nanosMin) && !t.After(nanosMax)
+}
+
+func timestampText(t time.Time) (string, error) {
+	t = t.UTC()
+	if y := t.Year(); y < 0 || y > 9999 {
+		return "", errTimestampRange
+	}
+	return t.Format("2006-01-02T15:04:05.999999999Z07:00"), nil
 }
 
 // staging returns the zeroed Go-side buffer the StoolapValue array is built in
@@ -629,8 +658,18 @@ func encodeValue(buf []byte, arg any, w *payloadWriter) error {
 		binary.LittleEndian.PutUint32(buf[8:], w.write(v))
 		binary.LittleEndian.PutUint64(buf[16:], uint64(len(v)))
 	case time.Time:
-		binary.LittleEndian.PutUint32(buf, typeTimestamp)
-		binary.LittleEndian.PutUint64(buf[8:], uint64(v.UnixNano()))
+		if timestampFits(v) {
+			binary.LittleEndian.PutUint32(buf, typeTimestamp)
+			binary.LittleEndian.PutUint64(buf[8:], uint64(v.UnixNano()))
+			break
+		}
+		text, err := timestampText(v)
+		if err != nil {
+			return err
+		}
+		binary.LittleEndian.PutUint32(buf, typeText)
+		binary.LittleEndian.PutUint32(buf[8:], w.write(unsafe.Slice(unsafe.StringData(text), len(text))))
+		binary.LittleEndian.PutUint64(buf[16:], uint64(len(text)))
 	default:
 		return errUnsupportedParamType
 	}

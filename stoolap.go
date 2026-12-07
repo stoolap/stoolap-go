@@ -57,6 +57,22 @@ const (
 	ErrTableNotFound
 	// ErrTableExists indicates the table already exists.
 	ErrTableExists
+	// ErrColumnNotFound indicates the referenced column does not exist.
+	ErrColumnNotFound
+	// ErrParse indicates the SQL text could not be parsed.
+	ErrParse
+	// ErrWriteConflict indicates another transaction's write was in the way;
+	// the statement or transaction may be retried.
+	ErrWriteConflict
+	// ErrTransactionAborted indicates the engine aborted the transaction; it
+	// may be retried.
+	ErrTransactionAborted
+	// ErrTableReadOnly indicates the open left the table read-only.
+	ErrTableReadOnly
+	// ErrQueryCancelled indicates the statement hit the query_timeout.
+	ErrQueryCancelled
+	// ErrDatabaseLocked indicates another process holds the database.
+	ErrDatabaseLocked
 )
 
 // Error is a stoolap engine error with a categorized error code.
@@ -81,6 +97,16 @@ func (e *Error) Code() ErrorCode { return e.code }
 // (unique, primary key, not null, check, or foreign key).
 func (e *Error) IsConstraintViolation() bool {
 	return e.code >= ErrUniqueConstraint && e.code <= ErrForeignKeyViolation
+}
+
+// IsRetryable reports whether running the statement or the transaction again
+// may succeed: a write conflict with another transaction, an aborted
+// transaction, or a statement whose table changed or was overtaken while it
+// ran. The C API carries only the message, so this reads it as the engine
+// writes it.
+func (e *Error) IsRetryable() bool {
+	return e.code == ErrWriteConflict || e.code == ErrTransactionAborted ||
+		strings.HasSuffix(e.msg, "retry the statement")
 }
 
 func newError(msg string) error {
@@ -110,6 +136,26 @@ func classifyError(msg string) ErrorCode {
 		if strings.Contains(msg, "already exists") {
 			return ErrTableExists
 		}
+		if strings.Contains(msg, "' is read-only: ") {
+			return ErrTableReadOnly
+		}
+	}
+	if strings.HasPrefix(msg, "column '") && strings.HasSuffix(msg, "' not found") {
+		return ErrColumnNotFound
+	}
+	if strings.HasPrefix(msg, "parse error: ") {
+		return ErrParse
+	}
+	if strings.HasPrefix(msg, "write conflict: ") {
+		return ErrWriteConflict
+	}
+	switch msg {
+	case "transaction aborted":
+		return ErrTransactionAborted
+	case "query cancelled":
+		return ErrQueryCancelled
+	case "database is locked by another process":
+		return ErrDatabaseLocked
 	}
 	return ErrGeneral
 }
@@ -1073,6 +1119,10 @@ func paramsDataSize(args []any) int {
 			dataSize += len(v)
 		case []byte:
 			dataSize += len(v)
+		case time.Time:
+			if !timestampFits(v) {
+				dataSize += timestampTextMax
+			}
 		}
 	}
 	return dataSize
@@ -1101,6 +1151,31 @@ func resizeBytes(buf []byte, size int) []byte {
 }
 
 var errUnsupportedParamType = errors.New("stoolap: unsupported parameter type")
+
+// A time.Time parameter travels as nanoseconds since the epoch when an int64
+// holds the instant, 1677-09-21 to 2262-04-11. Outside that it travels as
+// RFC 3339 text, which the engine reads into a TIMESTAMP of years 0000 to
+// 9999 (engine 0.5.2). A time beyond those years has no engine value.
+var (
+	nanosMin          = time.Unix(0, math.MinInt64)
+	nanosMax          = time.Unix(0, math.MaxInt64)
+	errTimestampRange = errors.New("stoolap: timestamp year outside 0000 to 9999")
+)
+
+// timestampTextMax bounds the text of a far timestamp, "0000-01-01T00:00:00.000000001Z".
+const timestampTextMax = 32
+
+func timestampFits(t time.Time) bool {
+	return !t.Before(nanosMin) && !t.After(nanosMax)
+}
+
+func timestampText(t time.Time) (string, error) {
+	t = t.UTC()
+	if y := t.Year(); y < 0 || y > 9999 {
+		return "", errTimestampRange
+	}
+	return t.Format("2006-01-02T15:04:05.999999999Z07:00"), nil
+}
 
 // emptyPayload gives an empty TEXT or BLOB parameter a non-NULL pointer. The
 // engine reads a NULL pointer as SQL NULL and only the length otherwise.
@@ -1162,9 +1237,20 @@ func encodeParamsBuffers(args []any, buf, data []byte) (encodedParams, error) {
 			}
 			binary.LittleEndian.PutUint64(buf[off+16:], uint64(len(v)))
 		case time.Time:
-			binary.LittleEndian.PutUint32(buf[off:], uint32(typeTimestamp))
-			nanos := v.UnixNano()
-			binary.LittleEndian.PutUint64(buf[off+8:], uint64(nanos))
+			if timestampFits(v) {
+				binary.LittleEndian.PutUint32(buf[off:], uint32(typeTimestamp))
+				binary.LittleEndian.PutUint64(buf[off+8:], uint64(v.UnixNano()))
+				continue
+			}
+			text, err := timestampText(v)
+			if err != nil {
+				return encodedParams{}, err
+			}
+			binary.LittleEndian.PutUint32(buf[off:], uint32(typeText))
+			copy(data[dataOff:dataOff+len(text)], text)
+			putPtr(buf[off+8:], uintptr(unsafe.Pointer(&data[dataOff])))
+			dataOff += len(text)
+			binary.LittleEndian.PutUint64(buf[off+16:], uint64(len(text)))
 		default:
 			return encodedParams{}, errUnsupportedParamType
 		}
@@ -1230,8 +1316,20 @@ func encodeValue(buf, data []byte, dataOff int, arg any) (int, error) {
 		}
 		binary.LittleEndian.PutUint64(buf[16:], uint64(len(v)))
 	case time.Time:
-		binary.LittleEndian.PutUint32(buf, uint32(typeTimestamp))
-		binary.LittleEndian.PutUint64(buf[8:], uint64(v.UnixNano()))
+		if timestampFits(v) {
+			binary.LittleEndian.PutUint32(buf, uint32(typeTimestamp))
+			binary.LittleEndian.PutUint64(buf[8:], uint64(v.UnixNano()))
+			break
+		}
+		text, err := timestampText(v)
+		if err != nil {
+			return dataOff, err
+		}
+		binary.LittleEndian.PutUint32(buf, uint32(typeText))
+		copy(data[dataOff:dataOff+len(text)], text)
+		putPtr(buf[8:], uintptr(unsafe.Pointer(&data[dataOff])))
+		dataOff += len(text)
+		binary.LittleEndian.PutUint64(buf[16:], uint64(len(text)))
 	default:
 		return dataOff, errUnsupportedParamType
 	}
@@ -1262,6 +1360,10 @@ func encodeNamedParams(args []sql.NamedArg) (encodedParams, error) {
 			dataSize += len(v)
 		case []byte:
 			dataSize += len(v)
+		case time.Time:
+			if !timestampFits(v) {
+				dataSize += timestampTextMax
+			}
 		}
 	}
 

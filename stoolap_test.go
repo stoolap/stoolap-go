@@ -1104,12 +1104,15 @@ func TestErrorCodes(t *testing.T) {
 	db.Exec(ctx, "CREATE TABLE t (id INTEGER PRIMARY KEY, email TEXT UNIQUE)")
 	db.ExecParams(ctx, "INSERT INTO t VALUES ($1, $2)", []any{int64(1), "alice@example.com"})
 
+	db.Exec(ctx, "CREATE TABLE nn (id INTEGER PRIMARY KEY, n TEXT NOT NULL)")
+
 	tests := []struct {
 		name    string
 		query   string
 		args    []any
 		code    ErrorCode
 		isConst bool
+		isQuery bool
 	}{
 		{
 			name:    "primary key duplicate",
@@ -1126,10 +1129,33 @@ func TestErrorCodes(t *testing.T) {
 			isConst: true,
 		},
 		{
+			name:    "not null constraint",
+			query:   "INSERT INTO nn VALUES ($1, $2)",
+			args:    []any{int64(1), nil},
+			code:    ErrNotNullConstraint,
+			isConst: true,
+		},
+		{
 			name:    "table not found",
 			query:   "SELECT * FROM nonexistent",
 			args:    nil,
 			code:    ErrTableNotFound,
+			isConst: false,
+			isQuery: true,
+		},
+		{
+			name:    "column not found",
+			query:   "SELECT nope FROM t",
+			args:    nil,
+			code:    ErrColumnNotFound,
+			isConst: false,
+			isQuery: true,
+		},
+		{
+			name:    "parse error",
+			query:   "SELEC 1",
+			args:    nil,
+			code:    ErrParse,
 			isConst: false,
 		},
 		{
@@ -1146,7 +1172,7 @@ func TestErrorCodes(t *testing.T) {
 			var err error
 			if len(tc.args) > 0 {
 				_, err = db.ExecParams(ctx, tc.query, tc.args)
-			} else if tc.code == ErrTableNotFound {
+			} else if tc.isQuery {
 				_, err = db.Query(ctx, tc.query)
 			} else {
 				_, err = db.Exec(ctx, tc.query)
@@ -1165,7 +1191,142 @@ func TestErrorCodes(t *testing.T) {
 			if tc.isConst && !stErr.IsConstraintViolation() {
 				t.Error("expected IsConstraintViolation() == true")
 			}
+			if stErr.IsRetryable() {
+				t.Error("expected IsRetryable() == false")
+			}
 		})
+	}
+}
+
+func TestWriteConflictIsRetryable(t *testing.T) {
+	db := openTestDB(t)
+	defer db.Close()
+	ctx := context.Background()
+	db.Exec(ctx, "CREATE TABLE c (id INTEGER PRIMARY KEY, v INTEGER)")
+	db.Exec(ctx, "INSERT INTO c VALUES (1, 0)")
+
+	other, err := db.Clone()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer other.Close()
+	tx1, err := db.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tx2, err := other.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx2.Rollback()
+	if _, err := tx1.Exec(ctx, "UPDATE c SET v = 1 WHERE id = 1"); err != nil {
+		t.Fatal(err)
+	}
+	// The second writer meets the first one's uncommitted row.
+	_, err = tx2.Exec(ctx, "UPDATE c SET v = 2 WHERE id = 1")
+	var stErr *Error
+	if !errors.As(err, &stErr) {
+		t.Fatalf("expected *stoolap.Error, got %T: %v", err, err)
+	}
+	if stErr.Code() != ErrWriteConflict || !stErr.IsRetryable() || stErr.IsConstraintViolation() {
+		t.Errorf("code %d retryable %v: %v", stErr.Code(), stErr.IsRetryable(), err)
+	}
+	if !strings.HasPrefix(err.Error(), "write conflict: ") {
+		t.Errorf("message changed: %v", err)
+	}
+	if err := tx1.Commit(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestRefusedCommit: the engine frees the transaction handle even when the
+// commit fails, so the error must come from the global slot, Rollback after
+// it must be a no-op, and the database must stay usable.
+func TestRefusedCommit(t *testing.T) {
+	db := openTestDB(t)
+	defer db.Close()
+	ctx := context.Background()
+	if _, err := db.Exec(ctx, "CREATE TABLE pk (id INTEGER PRIMARY KEY, v INTEGER)"); err != nil {
+		t.Fatal(err)
+	}
+	other, err := db.Clone()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer other.Close()
+
+	tx1, err := db.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tx2, err := other.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tx1.Exec(ctx, "INSERT INTO pk VALUES (1, 1)"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tx2.Exec(ctx, "INSERT INTO pk VALUES (1, 2)"); err != nil {
+		t.Fatal(err)
+	}
+	if err := tx1.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	err = tx2.Commit()
+	var stErr *Error
+	if !errors.As(err, &stErr) {
+		t.Fatalf("second commit of the same primary key: got %T %v, want *stoolap.Error", err, err)
+	}
+	if stErr.Code() != ErrPrimaryKeyConstraint || !strings.HasPrefix(err.Error(), "primary key constraint failed") {
+		t.Errorf("refused commit: code %d %q", stErr.Code(), err)
+	}
+	if err := tx2.Rollback(); err != nil {
+		t.Errorf("Rollback after a refused commit: %v", err)
+	}
+	if err := tx2.Commit(); err != nil {
+		t.Errorf("Commit after a refused commit: %v", err)
+	}
+
+	rows, err := db.Query(ctx, "SELECT v FROM pk WHERE id = 1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	var v int64
+	if !rows.Next() || rows.Scan(&v) != nil || v != 1 {
+		t.Errorf("row 1: v = %d, want 1 from the first commit", v)
+	}
+	if _, err := other.Exec(ctx, "INSERT INTO pk VALUES (2, 2)"); err != nil {
+		t.Errorf("insert after a refused commit: %v", err)
+	}
+}
+
+// TestClassifyErrorTexts covers the engine messages a unit test cannot raise
+// on an in-memory database, exactly as src/core/error.rs writes them.
+func TestClassifyErrorTexts(t *testing.T) {
+	cases := []struct {
+		msg       string
+		code      ErrorCode
+		retryable bool
+	}{
+		{"table 't' is read-only: volumes could not be rewritten", ErrTableReadOnly, false},
+		{"database is locked by another process", ErrDatabaseLocked, false},
+		{"query cancelled", ErrQueryCancelled, false},
+		{"transaction aborted", ErrTransactionAborted, true},
+		{"table 't' schema changed; retry the statement", ErrGeneral, true},
+		{"a truncate or drop overtook the statement's view; retry the statement", ErrGeneral, true},
+		{"write conflict: row 1 of table 'c' has uncommitted changes from transaction 3", ErrWriteConflict, true},
+		{"column 'nope' not found", ErrColumnNotFound, false},
+		{"table or view 'x' not found", ErrTableNotFound, false},
+		{"parse error: expected ';' or end of input, got '1' at position line 1, column 7", ErrParse, false},
+		{"not null constraint failed for column n", ErrNotNullConstraint, false},
+		{"type error: cannot cast TEXT 'abc' to INTEGER", ErrGeneral, false},
+	}
+	for _, c := range cases {
+		e := newError(c.msg).(*Error)
+		if e.Code() != c.code || e.IsRetryable() != c.retryable {
+			t.Errorf("%q: code %d retryable %v, want %d %v", c.msg, e.Code(), e.IsRetryable(), c.code, c.retryable)
+		}
 	}
 }
 
@@ -2208,16 +2369,197 @@ func TestTimestampTextFormsMatchEngine(t *testing.T) {
 		"2024/03/04", "03/04/2024", "04/03/2024", "15/05/2023", "05:06:07", "05:06:07.5", "05:06", "nope", "",
 	}
 	for _, in := range inputs {
-		rows, err := db.QueryParams(ctx, "SELECT CAST($1 AS TIMESTAMP), $1", []any{in})
+		rows, err := db.QueryParams(ctx, "SELECT $1", []any{in})
 		if err != nil {
 			t.Fatal(err)
 		}
 		rows.Next()
+		got := rows.Timestamp(0)
+		rows.Close()
+
+		// Engine 0.5.1 answers NULL for a text it cannot read; since core
+		// change 1259 the CAST is a type error instead. Both mean the engine
+		// refused the text, and then the driver must refuse it as well. A
+		// text the engine reads must give the driver the same instant.
+		rows, err = db.QueryParams(ctx, "SELECT CAST($1 AS TIMESTAMP)", []any{in})
+		if err == nil {
+			rows.Next()
+			err = rows.Err()
+		}
+		if err != nil {
+			if rows != nil {
+				rows.Close()
+			}
+			if !strings.HasPrefix(err.Error(), "type error: cannot cast TEXT") {
+				t.Fatalf("%q: %v", in, err)
+			}
+			if !got.IsZero() {
+				t.Errorf("%q: engine refuses it, driver read %v", in, got)
+			}
+			continue
+		}
 		engineNull := rows.IsNull(0)
-		engine, got := rows.Timestamp(0), rows.Timestamp(1)
+		engine := rows.Timestamp(0)
 		rows.Close()
 		if engineNull != got.IsZero() || (!engineNull && !engine.Equal(got)) {
 			t.Errorf("%q: engine null=%v %v, driver %v", in, engineNull, engine, got)
 		}
+	}
+}
+
+// farTimes are timestamps the 0.5.2 engine stores: three outside the int64
+// nanosecond range, which travel as text, and the two nanosecond edges of
+// what a table keeps below a microsecond, which must not round.
+var farTimes = []time.Time{
+	time.Date(1, 1, 1, 0, 0, 0, 0, time.UTC),
+	time.Date(1500, 6, 15, 12, 0, 0, 123456000, time.UTC),
+	time.Date(9999, 12, 31, 23, 59, 59, 999999000, time.UTC),
+	time.Date(1680, 1, 1, 0, 0, 0, 1, time.UTC),
+	time.Date(2253, 12, 31, 23, 59, 59, 999999999, time.UTC),
+}
+
+func TestFarTimestampParams(t *testing.T) {
+	db := openTestDB(t)
+	defer db.Close()
+	ctx := context.Background()
+
+	if _, err := db.Exec(ctx, "CREATE TABLE w (id INTEGER PRIMARY KEY, ts TIMESTAMP)"); err != nil {
+		t.Fatal(err)
+	}
+	stmt, err := db.Prepare(ctx, "INSERT INTO w VALUES ($1, $2)")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stmt.Close()
+	var batch [][]any
+	for i, ts := range farTimes {
+		id := int64(i)
+		if _, err := db.ExecParams(ctx, "INSERT INTO w VALUES ($1, $2)", []any{id, ts}); err != nil {
+			t.Fatalf("positional %v: %v", ts, err)
+		}
+		if _, err := db.ExecNamed(ctx, "INSERT INTO w VALUES (:id, :ts)", []sql.NamedArg{sql.Named("id", id+100), sql.Named("ts", ts)}); err != nil {
+			t.Fatalf("named %v: %v", ts, err)
+		}
+		if _, err := stmt.ExecContext(ctx, []any{id + 200, ts}); err != nil {
+			t.Fatalf("prepared %v: %v", ts, err)
+		}
+		batch = append(batch, []any{id + 300, ts})
+	}
+	if _, err := stmt.ExecBatch(ctx, batch); err != nil {
+		t.Fatalf("batch: %v", err)
+	}
+
+	for i, want := range farTimes {
+		for _, base := range []int64{0, 100, 200, 300} {
+			id := base + int64(i)
+			rows, err := db.QueryParams(ctx, "SELECT ts FROM w WHERE id = $1", []any{id})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !rows.Next() {
+				t.Fatalf("id %d: no row: %v", id, rows.Err())
+			}
+			var got time.Time
+			var nt sql.NullTime
+			if err := rows.Scan(&got); err != nil {
+				t.Fatalf("id %d: %v", id, err)
+			}
+			if err := rows.Scan(&nt); err != nil {
+				t.Fatalf("id %d: %v", id, err)
+			}
+			if !got.Equal(want) || !nt.Valid || !nt.Time.Equal(want) || !rows.Timestamp(0).Equal(want) {
+				t.Errorf("id %d: stored %v, want %v", id, got, want)
+			}
+			rows.Close()
+		}
+		rows, err := db.QueryParams(ctx, "SELECT $1", []any{want})
+		if err != nil {
+			t.Fatal(err)
+		}
+		rows.Next()
+		if got := rows.Timestamp(0); !got.Equal(want) {
+			t.Errorf("SELECT $1 with %v gave %v", want, got)
+		}
+		rows.Close()
+	}
+
+	beyond := time.Date(10000, 1, 1, 0, 0, 0, 0, time.UTC)
+	if _, err := db.ExecParams(ctx, "INSERT INTO w VALUES ($1, $2)", []any{int64(999), beyond}); !errors.Is(err, errTimestampRange) {
+		t.Errorf("year 10000: err = %v, want errTimestampRange", err)
+	}
+	if _, err := stmt.ExecBatch(ctx, [][]any{{int64(998), beyond}}); !errors.Is(err, errTimestampRange) {
+		t.Errorf("year 10000 in a batch: err = %v, want errTimestampRange", err)
+	}
+}
+
+func TestFarTimestampText(t *testing.T) {
+	db := openTestDB(t)
+	defer db.Close()
+	ctx := context.Background()
+
+	// Written as SQL text, read back through every typed path; the engine
+	// hands a timestamp outside the int64 nanosecond range over as text.
+	if _, err := db.Exec(ctx, "CREATE TABLE w (id INTEGER PRIMARY KEY, ts TIMESTAMP)"); err != nil {
+		t.Fatal(err)
+	}
+	for i, ts := range farTimes {
+		if _, err := db.ExecParams(ctx, "INSERT INTO w VALUES ($1, $2)", []any{int64(i), ts.Format("2006-01-02 15:04:05.999999999")}); err != nil {
+			t.Fatalf("%v: %v", ts, err)
+		}
+	}
+	rows, err := db.Query(ctx, "SELECT ts FROM w ORDER BY id")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	for i, want := range farTimes {
+		if !rows.Next() {
+			t.Fatalf("row %d missing: %v", i, rows.Err())
+		}
+		var got time.Time
+		var s string
+		if err := rows.Scan(&got); err != nil {
+			t.Fatalf("row %d: %v", i, err)
+		}
+		if err := rows.Scan(&s); err != nil {
+			t.Fatalf("row %d: %v", i, err)
+		}
+		if !got.Equal(want) || !rows.Timestamp(0).Equal(want) {
+			t.Errorf("row %d: read %v, want %v", i, got, want)
+		}
+		if parsed, ok := parseTimestamp(s); !ok || !parsed.Equal(want) {
+			t.Errorf("row %d: text form %q does not read back as %v", i, s, want)
+		}
+	}
+}
+
+func TestDatabaseSQLFarTimestamp(t *testing.T) {
+	dsn := fmt.Sprintf("memory://sqltest%d", testDBCounter.Add(1))
+	db, err := sql.Open("stoolap", dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if _, err := db.Exec("CREATE TABLE w (id INTEGER PRIMARY KEY, ts TIMESTAMP)"); err != nil {
+		t.Fatal(err)
+	}
+	for i, ts := range farTimes {
+		if _, err := db.Exec("INSERT INTO w VALUES (?, ?)", int64(i), ts); err != nil {
+			t.Fatalf("%v: %v", ts, err)
+		}
+	}
+	// A value the int64 nanoseconds hold arrives as time.Time. A far one
+	// arrives as the engine's RFC 3339 text: the result carries no column
+	// types, so the driver cannot tell it from a TEXT column.
+	var near time.Time
+	if err := db.QueryRow("SELECT ts FROM w WHERE id = 3").Scan(&near); err != nil || !near.Equal(farTimes[3]) {
+		t.Errorf("near: %v %v, want %v", near, err, farTimes[3])
+	}
+	var far string
+	if err := db.QueryRow("SELECT ts FROM w WHERE id = 1").Scan(&far); err != nil {
+		t.Fatal(err)
+	}
+	if parsed, ok := parseTimestamp(far); !ok || !parsed.Equal(farTimes[1]) {
+		t.Errorf("far: %q, want the text of %v", far, farTimes[1])
 	}
 }
