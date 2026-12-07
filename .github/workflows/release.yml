@@ -8,7 +8,7 @@ permissions:
   contents: write
 
 env:
-  STOOLAP_ENGINE_REF: v0.5.1
+  STOOLAP_ENGINE_REF: v0.5.2
 
 jobs:
   build:
