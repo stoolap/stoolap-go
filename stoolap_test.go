@@ -1104,12 +1104,15 @@ func TestErrorCodes(t *testing.T) {
 	db.Exec(ctx, "CREATE TABLE t (id INTEGER PRIMARY KEY, email TEXT UNIQUE)")
 	db.ExecParams(ctx, "INSERT INTO t VALUES ($1, $2)", []any{int64(1), "alice@example.com"})
 
+	db.Exec(ctx, "CREATE TABLE nn (id INTEGER PRIMARY KEY, n TEXT NOT NULL)")
+
 	tests := []struct {
 		name    string
 		query   string
 		args    []any
 		code    ErrorCode
 		isConst bool
+		isQuery bool
 	}{
 		{
 			name:    "primary key duplicate",
@@ -1126,10 +1129,33 @@ func TestErrorCodes(t *testing.T) {
 			isConst: true,
 		},
 		{
+			name:    "not null constraint",
+			query:   "INSERT INTO nn VALUES ($1, $2)",
+			args:    []any{int64(1), nil},
+			code:    ErrNotNullConstraint,
+			isConst: true,
+		},
+		{
 			name:    "table not found",
 			query:   "SELECT * FROM nonexistent",
 			args:    nil,
 			code:    ErrTableNotFound,
+			isConst: false,
+			isQuery: true,
+		},
+		{
+			name:    "column not found",
+			query:   "SELECT nope FROM t",
+			args:    nil,
+			code:    ErrColumnNotFound,
+			isConst: false,
+			isQuery: true,
+		},
+		{
+			name:    "parse error",
+			query:   "SELEC 1",
+			args:    nil,
+			code:    ErrParse,
 			isConst: false,
 		},
 		{
@@ -1146,7 +1172,7 @@ func TestErrorCodes(t *testing.T) {
 			var err error
 			if len(tc.args) > 0 {
 				_, err = db.ExecParams(ctx, tc.query, tc.args)
-			} else if tc.code == ErrTableNotFound {
+			} else if tc.isQuery {
 				_, err = db.Query(ctx, tc.query)
 			} else {
 				_, err = db.Exec(ctx, tc.query)
@@ -1165,7 +1191,80 @@ func TestErrorCodes(t *testing.T) {
 			if tc.isConst && !stErr.IsConstraintViolation() {
 				t.Error("expected IsConstraintViolation() == true")
 			}
+			if stErr.IsRetryable() {
+				t.Error("expected IsRetryable() == false")
+			}
 		})
+	}
+}
+
+func TestWriteConflictIsRetryable(t *testing.T) {
+	db := openTestDB(t)
+	defer db.Close()
+	ctx := context.Background()
+	db.Exec(ctx, "CREATE TABLE c (id INTEGER PRIMARY KEY, v INTEGER)")
+	db.Exec(ctx, "INSERT INTO c VALUES (1, 0)")
+
+	other, err := db.Clone()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer other.Close()
+	tx1, err := db.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tx2, err := other.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx2.Rollback()
+	if _, err := tx1.Exec(ctx, "UPDATE c SET v = 1 WHERE id = 1"); err != nil {
+		t.Fatal(err)
+	}
+	// The second writer meets the first one's uncommitted row.
+	_, err = tx2.Exec(ctx, "UPDATE c SET v = 2 WHERE id = 1")
+	var stErr *Error
+	if !errors.As(err, &stErr) {
+		t.Fatalf("expected *stoolap.Error, got %T: %v", err, err)
+	}
+	if stErr.Code() != ErrWriteConflict || !stErr.IsRetryable() || stErr.IsConstraintViolation() {
+		t.Errorf("code %d retryable %v: %v", stErr.Code(), stErr.IsRetryable(), err)
+	}
+	if !strings.HasPrefix(err.Error(), "write conflict: ") {
+		t.Errorf("message changed: %v", err)
+	}
+	if err := tx1.Commit(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestClassifyErrorTexts covers the engine messages a unit test cannot raise
+// on an in-memory database, exactly as src/core/error.rs writes them.
+func TestClassifyErrorTexts(t *testing.T) {
+	cases := []struct {
+		msg       string
+		code      ErrorCode
+		retryable bool
+	}{
+		{"table 't' is read-only: volumes could not be rewritten", ErrTableReadOnly, false},
+		{"database is locked by another process", ErrDatabaseLocked, false},
+		{"query cancelled", ErrQueryCancelled, false},
+		{"transaction aborted", ErrTransactionAborted, true},
+		{"table 't' schema changed; retry the statement", ErrGeneral, true},
+		{"a truncate or drop overtook the statement's view; retry the statement", ErrGeneral, true},
+		{"write conflict: row 1 of table 'c' has uncommitted changes from transaction 3", ErrWriteConflict, true},
+		{"column 'nope' not found", ErrColumnNotFound, false},
+		{"table or view 'x' not found", ErrTableNotFound, false},
+		{"parse error: expected ';' or end of input, got '1' at position line 1, column 7", ErrParse, false},
+		{"not null constraint failed for column n", ErrNotNullConstraint, false},
+		{"type error: cannot cast TEXT 'abc' to INTEGER", ErrGeneral, false},
+	}
+	for _, c := range cases {
+		e := newError(c.msg).(*Error)
+		if e.Code() != c.code || e.IsRetryable() != c.retryable {
+			t.Errorf("%q: code %d retryable %v, want %d %v", c.msg, e.Code(), e.IsRetryable(), c.code, c.retryable)
+		}
 	}
 }
 

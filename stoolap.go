@@ -57,6 +57,22 @@ const (
 	ErrTableNotFound
 	// ErrTableExists indicates the table already exists.
 	ErrTableExists
+	// ErrColumnNotFound indicates the referenced column does not exist.
+	ErrColumnNotFound
+	// ErrParse indicates the SQL text could not be parsed.
+	ErrParse
+	// ErrWriteConflict indicates another transaction's write was in the way;
+	// the statement or transaction may be retried.
+	ErrWriteConflict
+	// ErrTransactionAborted indicates the engine aborted the transaction; it
+	// may be retried.
+	ErrTransactionAborted
+	// ErrTableReadOnly indicates the open left the table read-only.
+	ErrTableReadOnly
+	// ErrQueryCancelled indicates the statement hit the query_timeout.
+	ErrQueryCancelled
+	// ErrDatabaseLocked indicates another process holds the database.
+	ErrDatabaseLocked
 )
 
 // Error is a stoolap engine error with a categorized error code.
@@ -81,6 +97,16 @@ func (e *Error) Code() ErrorCode { return e.code }
 // (unique, primary key, not null, check, or foreign key).
 func (e *Error) IsConstraintViolation() bool {
 	return e.code >= ErrUniqueConstraint && e.code <= ErrForeignKeyViolation
+}
+
+// IsRetryable reports whether running the statement or the transaction again
+// may succeed: a write conflict with another transaction, an aborted
+// transaction, or a statement whose table changed or was overtaken while it
+// ran. The C API carries only the message, so this reads it as the engine
+// writes it.
+func (e *Error) IsRetryable() bool {
+	return e.code == ErrWriteConflict || e.code == ErrTransactionAborted ||
+		strings.HasSuffix(e.msg, "retry the statement")
 }
 
 func newError(msg string) error {
@@ -110,6 +136,26 @@ func classifyError(msg string) ErrorCode {
 		if strings.Contains(msg, "already exists") {
 			return ErrTableExists
 		}
+		if strings.Contains(msg, "' is read-only: ") {
+			return ErrTableReadOnly
+		}
+	}
+	if strings.HasPrefix(msg, "column '") && strings.HasSuffix(msg, "' not found") {
+		return ErrColumnNotFound
+	}
+	if strings.HasPrefix(msg, "parse error: ") {
+		return ErrParse
+	}
+	if strings.HasPrefix(msg, "write conflict: ") {
+		return ErrWriteConflict
+	}
+	switch msg {
+	case "transaction aborted":
+		return ErrTransactionAborted
+	case "query cancelled":
+		return ErrQueryCancelled
+	case "database is locked by another process":
+		return ErrDatabaseLocked
 	}
 	return ErrGeneral
 }

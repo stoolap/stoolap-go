@@ -415,6 +415,8 @@ tx.Commit()
 | JSON | `string` | `string`, `sql.NullString` |
 | VECTOR/BLOB | `[]byte` | `[]byte` (nil for NULL) |
 
+A `time.Time` binds as nanoseconds since the epoch when an int64 holds it (1677-09-21 to 2262-04-11) and as RFC 3339 text otherwise, which the engine reads into a TIMESTAMP of years 0000 to 9999; a year beyond that is an error. A TIMESTAMP column value outside the nanosecond range arrives from the engine as its RFC 3339 text: `Rows.Timestamp`, `Scan` into `time.Time` and `sql.NullTime` parse it, while `Scan` into `any`, `FetchAll`, `QueryAll` and the `database/sql` driver hand over the text, because the result carries no column types to tell such a cell from a TEXT column.
+
 A nil `[]byte` binds as NULL; an empty one binds as an empty value. Scanning any column into a `string` gives the engine's text form, the same as `CAST(x AS TEXT)` except that a float whose shortest representation ends in an exact decimal tie may round its last digit differently. Scanning TEXT into `time.Time` accepts RFC 3339 with Z or an offset, ISO and SQL style with an optional fraction, a bare date, and `YYYY/MM/DD HH:MM:SS`; text in another form is a Scan error.
 
 ## Error Handling
@@ -443,6 +445,8 @@ if errors.As(err, &stErr) && stErr.IsConstraintViolation() {
 }
 ```
 
+Use `IsRetryable()` to tell a failure worth running again (a write conflict with another transaction, an aborted transaction, a statement overtaken by a schema change) from a real one. A refused COMMIT has already rolled the transaction back; start a new one. The C API hands over only the error message, so the codes are read from the text the engine writes.
+
 | ErrorCode | Description |
 |-----------|-------------|
 | `ErrGeneral` | Uncategorized error |
@@ -453,6 +457,17 @@ if errors.As(err, &stErr) && stErr.IsConstraintViolation() {
 | `ErrForeignKeyViolation` | Foreign key violation |
 | `ErrTableNotFound` | Table does not exist |
 | `ErrTableExists` | Table already exists |
+| `ErrColumnNotFound` | Column does not exist |
+| `ErrParse` | SQL text could not be parsed |
+| `ErrWriteConflict` | Another transaction's write was in the way; retryable |
+| `ErrTransactionAborted` | The engine aborted the transaction; retryable |
+| `ErrTableReadOnly` | The open left the table read-only |
+| `ErrQueryCancelled` | The statement hit `query_timeout` |
+| `ErrDatabaseLocked` | Another process holds the database |
+
+### Upgrading to 0.5.2
+
+A database the 0.5.2 engine has opened does not open with 0.5.1 or earlier: copy the directory first if you may need to go back. A row with a timestamp outside 1680 to 2254 that has digits below a microsecond stops the open; give it a time the engine stores, with the release that wrote it, then upgrade. Several statements that answered NULL now fail: a CAST its target cannot read, arithmetic or SUM and AVG over text, a double-quoted word that names no column, an unknown PRAGMA or SET, and a positional parameter list longer than the statement's slots. `KEY` is a reserved word; write a column of that name as `"key"`.
 
 ## Thread Safety
 
