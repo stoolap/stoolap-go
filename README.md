@@ -381,8 +381,8 @@ db.ExecContext(ctx, "INSERT INTO users VALUES (:id, :name, :age)",
 ```go
 tx, _ := db.Begin(ctx)
 
-tx.ExecParams(ctx, "INSERT INTO users VALUES ($1, $2)", []any{int64(1), "Alice"})
-tx.ExecParams(ctx, "INSERT INTO users VALUES ($1, $2)", []any{int64(2), "Bob"})
+tx.ExecParams(ctx, "INSERT INTO users VALUES ($1, $2, $3)", []any{int64(1), "Alice", int64(30)})
+tx.ExecParams(ctx, "INSERT INTO users VALUES ($1, $2, $3)", []any{int64(2), "Bob", int64(25)})
 
 tx.Commit()
 ```
